@@ -15,8 +15,11 @@ use swc_common::{
 };
 use swc_ecma_ast::{EsVersion, Ident};
 
-pub use self::content_tag::{find_first_closing_tag, ContentTagError, ContentTagParser, OpenTag};
 use self::table::{ByteHandler, BYTE_HANDLERS};
+pub use self::{
+    content_tag::{find_first_closing_tag, ContentTagError, ContentTagParser, OpenTag},
+    content_tag_scan::{scan_content_tags, ContentTagScan, ScannedContentTag},
+};
 use crate::{
     byte_search,
     error::{Error, SyntaxError},
@@ -39,6 +42,7 @@ pub(crate) mod capturing;
 mod char_ext;
 mod comments_buffer;
 mod content_tag;
+mod content_tag_scan;
 mod number;
 pub(crate) mod search;
 pub(crate) mod state;
@@ -246,6 +250,11 @@ pub struct Lexer<'a> {
     /// Describes the content tags to read. When [None], no content tags are
     /// read.
     content_tag_parser: Option<&'a dyn ContentTagParser>,
+
+    /// When a content tag's end cannot be found, record the error and carry
+    /// on, instead of failing on every following token. Only
+    /// [scan_content_tags] sets this.
+    recover_content_tags: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -348,6 +357,7 @@ impl<'a> Lexer<'a> {
             atoms: Default::default(),
             token_flags: TokenFlags::empty(),
             content_tag_parser: None,
+            recover_content_tags: false,
         }
     }
 
@@ -485,28 +495,27 @@ impl<'a> Lexer<'a> {
             unreachable!("a content tag is only read when a content tag parser is set");
         };
         let (source, offset) = self.source_and_offset(start);
-        let close = format!("</{}>", open.name);
 
-        let end = match parser.find_end(source, &open) {
-            // The parser must point at a closing tag at or after the start of
-            // the content.
-            Ok(end)
-                if end >= offset
-                    && source.is_char_boundary(end)
-                    && source[end..].starts_with(&close) =>
-            {
-                end
+        let end = match self.content_end(parser.find_end(source, &open), source, &open) {
+            Ok(end) => end,
+            Err(error) if self.recover_content_tags => {
+                // Fall back to the first closing tag. When there is none,
+                // give up on this content tag and read what follows it as
+                // JavaScript.
+                let fallback = find_first_closing_tag(source, &open);
+                match self.content_end(fallback, source, &open) {
+                    Ok(end) => {
+                        self.push_error(error);
+                        end
+                    }
+                    Err(_) => {
+                        self.state.content_tag_template = ContentTagState::None;
+                        self.state.open_content_tag = None;
+                        return Err(error);
+                    }
+                }
             }
-            Ok(_) => {
-                return self.error(
-                    start,
-                    SyntaxError::ContentEndIsNotClosingTag { tag: open.name },
-                )
-            }
-            Err(err) => {
-                let pos = self.input().start_pos() + BytePos(err.offset.min(source.len()) as u32);
-                return self.error_span(Span::new(pos, pos), SyntaxError::ContentTag(err.message));
-            }
+            Err(error) => return Err(error),
         };
 
         self.bump(end - offset);
@@ -518,6 +527,36 @@ impl<'a> Lexer<'a> {
         }
         .into();
         Ok(Token::content_tag_content(value, self))
+    }
+
+    // Checks the end that a content tag parser returned. It must be the start
+    // of the closing tag, at or after the start of the content.
+    fn content_end(
+        &self,
+        found: Result<usize, ContentTagError>,
+        source: &str,
+        open: &OpenTag,
+    ) -> LexResult<usize> {
+        let close = format!("</{}>", open.name);
+        match found {
+            Ok(end)
+                if end >= open.content_start
+                    && source.is_char_boundary(end)
+                    && source[end..].starts_with(&close) =>
+            {
+                Ok(end)
+            }
+            Ok(_) => self.error(
+                self.cur_pos(),
+                SyntaxError::ContentEndIsNotClosingTag {
+                    tag: open.name.clone(),
+                },
+            ),
+            Err(err) => {
+                let pos = self.input().start_pos() + BytePos(err.offset.min(source.len()) as u32);
+                self.error_span(Span::new(pos, pos), SyntaxError::ContentTag(err.message))
+            }
+        }
     }
 
     fn end_content_tag_template(&mut self) -> LexResult<Token> {
