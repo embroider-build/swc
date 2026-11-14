@@ -7,7 +7,7 @@ use swc_atoms::{
 use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::EsVersion;
 
-use super::{Context, Input, Lexer};
+use super::{Context, Input, Lexer, OpenTag};
 use crate::{
     byte_search,
     error::{Error, SyntaxError},
@@ -51,6 +51,9 @@ pub struct State {
     pub(super) token_value: Option<TokenValue>,
     token_type: Token,
     pub content_tag_template: ContentTagState,
+    /// The content tag being read, while `content_tag_template` is not
+    /// [ContentTagState::None].
+    pub(crate) open_content_tag: Option<OpenTag>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -788,6 +791,7 @@ impl State {
             token_value: None,
             token_type: Token::Eof,
             content_tag_template: ContentTagState::None,
+            open_content_tag: None,
         }
     }
 

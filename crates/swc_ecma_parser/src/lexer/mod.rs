@@ -15,6 +15,7 @@ use swc_common::{
 };
 use swc_ecma_ast::{EsVersion, Ident};
 
+pub use self::content_tag::{find_first_closing_tag, ContentTagError, ContentTagParser, OpenTag};
 use self::table::{ByteHandler, BYTE_HANDLERS};
 use crate::{
     byte_search,
@@ -37,6 +38,7 @@ use crate::{
 pub(crate) mod capturing;
 mod char_ext;
 mod comments_buffer;
+mod content_tag;
 mod number;
 pub(crate) mod search;
 pub(crate) mod state;
@@ -240,6 +242,10 @@ pub struct Lexer<'a> {
     module_errors: Vec<Error>,
 
     atoms: Rc<AtomStoreCell>,
+
+    /// Describes the content tags to read. When [None], no content tags are
+    /// read.
+    content_tag_parser: Option<&'a dyn ContentTagParser>,
 }
 
 impl<'a> Lexer<'a> {
@@ -341,7 +347,14 @@ impl<'a> Lexer<'a> {
             module_errors: Default::default(),
             atoms: Default::default(),
             token_flags: TokenFlags::empty(),
+            content_tag_parser: None,
         }
+    }
+
+    /// Reads the content tags that `parser` describes.
+    pub fn with_content_tag_parser(mut self, parser: &'a dyn ContentTagParser) -> Self {
+        self.content_tag_parser = Some(parser);
+        self
     }
 
     /// babel: `getTokenFromCode`
@@ -436,36 +449,87 @@ impl<'a> Lexer<'a> {
     }
 }
 
-impl Lexer<'_> {
+impl<'a> Lexer<'a> {
+    // The whole input, and the byte offset in it of `pos`.
+    fn source_and_offset(&self, pos: BytePos) -> (&'a str, usize) {
+        let input_start = self.input().start_pos();
+        let source = unsafe {
+            // safety: the input's own start and end positions are valid
+            self.input().slice_str(input_start, self.input().end_pos())
+        };
+        (source, (pos - input_start).0 as usize)
+    }
+
+    // Called just after the `<` at `start`. Reads `name>` when `name` is one
+    // of the content tag parser's tags.
+    fn read_content_tag_start(&mut self, start: BytePos) -> Option<Token> {
+        let parser = self.content_tag_parser?;
+        let rest = self.input().as_str();
+        let name = parser.tags().iter().find(|name| {
+            rest.strip_prefix(name.as_str())
+                .is_some_and(|after| after.starts_with('>'))
+        })?;
+        self.bump(name.len() + 1);
+        let (_, tag_start) = self.source_and_offset(start);
+        let (_, content_start) = self.source_and_offset(self.cur_pos());
+        self.state.open_content_tag = Some(OpenTag::new(name.clone(), tag_start, content_start));
+        self.state.content_tag_template = ContentTagState::Reading;
+        Some(Token::ContentTagStart)
+    }
+
     fn read_content_tag_template(&mut self) -> LexResult<Token> {
         let start = self.cur_pos();
-        loop {
-            if !self.cur().is_some() {
-                return self.error(start, SyntaxError::Eof);
+        let (Some(parser), Some(open)) =
+            (self.content_tag_parser, self.state.open_content_tag.clone())
+        else {
+            unreachable!("a content tag is only read when a content tag parser is set");
+        };
+        let (source, offset) = self.source_and_offset(start);
+        let close = format!("</{}>", open.name);
+
+        let end = match parser.find_end(source, &open) {
+            // The parser must point at a closing tag at or after the start of
+            // the content.
+            Ok(end)
+                if end >= offset
+                    && source.is_char_boundary(end)
+                    && source[end..].starts_with(&close) =>
+            {
+                end
             }
-            if self.is_str("</template>") {
-                self.state.content_tag_template = ContentTagState::Ending;
-                let slice_end = self.cur_pos();
-                let value: Atom = unsafe {
-                    // safety: we know start and slice_end are valid cursor
-                    // positions because that's where we got them from
-                    self.input.slice(start, slice_end)
-                }
-                .into();
-                return Ok(Token::content_tag_content(value, self));
+            Ok(_) => {
+                return self.error(
+                    start,
+                    SyntaxError::ContentEndIsNotClosingTag { tag: open.name },
+                )
             }
-            self.bump(1);
+            Err(err) => {
+                let pos = self.input().start_pos() + BytePos(err.offset.min(source.len()) as u32);
+                return self.error_span(Span::new(pos, pos), SyntaxError::ContentTag(err.message));
+            }
+        };
+
+        self.bump(end - offset);
+        self.state.content_tag_template = ContentTagState::Ending;
+        let value: Atom = unsafe {
+            // safety: start and the current position are valid cursor
+            // positions because that's where we got them from
+            self.input.slice(start, self.cur_pos())
         }
+        .into();
+        Ok(Token::content_tag_content(value, self))
     }
 
     fn end_content_tag_template(&mut self) -> LexResult<Token> {
         let start = self.cur_pos();
-        if !self.cur().is_some() || !self.is_str("</template>") {
+        let Some(open) = self.state.open_content_tag.take() else {
+            unreachable!("a content tag is only closed after it was opened");
+        };
+        let close = format!("</{}>", open.name);
+        if !self.is_str(&close) {
             return self.error(start, SyntaxError::Eof);
         }
-        for _ in 0..11 {
-            self.bump(1);
-        }
+        self.bump(close.len());
         self.state.content_tag_template = ContentTagState::None;
         Ok(Token::ContentTagEnd)
     }
@@ -475,13 +539,10 @@ impl Lexer<'_> {
         let start = self.cur_pos();
         self.bump(1); // first `<` or `>`
 
-        if C == b'<' && self.is_str("template>") {
-            // consume the rest of the opening <template> tag
-            for _ in 0..9 {
-                self.bump(1);
+        if C == b'<' {
+            if let Some(token) = self.read_content_tag_start(start) {
+                return Ok(token);
             }
-            self.state.content_tag_template = ContentTagState::Reading;
-            return Ok(Token::ContentTagStart);
         }
 
         // XML style comment. `<!--`

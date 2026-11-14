@@ -1406,3 +1406,42 @@ fn test_str_lit_inner(input: PathBuf) {
 
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn content_tags_are_printed_with_their_own_names() {
+    use self::swc_ecma_parser::lexer::{ContentTagParser, Lexer};
+
+    struct Tags(Vec<String>);
+    impl ContentTagParser for Tags {
+        fn tags(&self) -> &[String] {
+            &self.0
+        }
+    }
+
+    let tags = Tags(vec!["template".into(), "style".into()]);
+    let from = "let a = <template>x</template>;\nlet b = <style>y</style>;\n";
+    let out = ::testing::run_test(false, |cm, handler| {
+        let src = cm.new_source_file(FileName::Real("custom.js".into()).into(), from.to_string());
+        let lexer = Lexer::new(
+            Syntax::Es(Default::default()),
+            Default::default(),
+            StringInput::from(&*src),
+            None,
+        )
+        .with_content_tag_parser(&tags);
+        let module = Parser::new_from(lexer)
+            .parse_module()
+            .map_err(|e| e.into_diagnostic(handler).emit())?;
+        let out = Builder {
+            cfg: Default::default(),
+            cm,
+            comments: Default::default(),
+        }
+        .text(from, |e| module.emit_with(e).unwrap());
+        Ok(out)
+    })
+    .unwrap();
+
+    assert!(out.contains("<template>x</template>"), "{out}");
+    assert!(out.contains("<style>y</style>"), "{out}");
+}

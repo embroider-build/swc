@@ -2630,9 +2630,11 @@ impl MacroNode for IdentName {
 #[node_impl]
 impl MacroNode for ContentTagExpression {
     fn emit(&mut self, emitter: &mut Macro) -> Result {
-        emitter.wr.write_str_lit(self.span, "<template>")?;
+        let opening = content_tag_text(&*emitter.cm, self.opening.span, "<template>");
+        let closing = content_tag_text(&*emitter.cm, self.closing.span, "</template>");
+        emitter.wr.write_str_lit(self.span, &opening)?;
         emitter.emit_atom(self.span, &self.contents.value)?;
-        emitter.wr.write_str_lit(self.span, "</template>")?;
+        emitter.wr.write_str_lit(self.span, &closing)?;
         Ok(())
     }
 }
@@ -2640,11 +2642,24 @@ impl MacroNode for ContentTagExpression {
 #[node_impl]
 impl MacroNode for ContentTagMember {
     fn emit(&mut self, emitter: &mut Macro) -> Result {
-        emitter.wr.write_str_lit(self.span, "<template>")?;
+        let opening = content_tag_text(&*emitter.cm, self.opening.span, "<template>");
+        let closing = content_tag_text(&*emitter.cm, self.closing.span, "</template>");
+        emitter.wr.write_str_lit(self.span, &opening)?;
         emitter.emit_atom(self.span, &self.contents.value)?;
-        emitter.wr.write_str_lit(self.span, "</template>")?;
+        emitter.wr.write_str_lit(self.span, &closing)?;
         Ok(())
     }
+}
+
+// The text of a content tag's opening or closing tag. The tree does not
+// record the tag's name, so it is read back from the source. A node made
+// without a source position is printed as a `<template>` tag.
+fn content_tag_text<S: SourceMapper>(cm: &S, span: Span, fallback: &str) -> String {
+    if span.is_dummy() {
+        return fallback.to_string();
+    }
+    cm.span_to_snippet(span)
+        .unwrap_or_else(|_| fallback.to_string())
 }
 
 #[cfg(swc_ast_unknown)]

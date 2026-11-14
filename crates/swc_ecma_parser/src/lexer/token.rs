@@ -877,9 +877,9 @@ impl Display for Token {
             Token::Shebang => "#!",
             Token::LessSlash => "</",
             Token::Eof => "<eof>",
-            Token::ContentTagStart => "<template>",
+            Token::ContentTagStart => "<content tag start>",
             Token::ContentTagContent => "<content tag content>",
-            Token::ContentTagEnd => "</template>",
+            Token::ContentTagEnd => "<content tag end>",
         };
         f.write_str(s)
     }

@@ -300,6 +300,14 @@ pub enum SyntaxError {
     ReservedTypeAssertion,
     ReservedArrowTypeParam,
     EmptyTypeArgumentList,
+
+    /// A content tag parser could not read a content tag.
+    ContentTag(String),
+    /// A content tag parser returned a position that is not the start of the
+    /// closing tag.
+    ContentEndIsNotClosingTag {
+        tag: String,
+    },
 }
 
 impl SyntaxError {
@@ -547,6 +555,12 @@ impl SyntaxError {
             SyntaxError::TS1141 => "literal in an import type should be string literal".into(),
 
             SyntaxError::Eof => "Unexpected eof".into(),
+
+            SyntaxError::ContentTag(message) => message.clone().into(),
+            SyntaxError::ContentEndIsNotClosingTag { tag } => format!(
+                "The content tag parser did not return the position of a closing `</{tag}>` tag"
+            )
+            .into(),
 
             SyntaxError::TS2703 => {
                 "The operand of a delete operator must be a property reference.".into()
