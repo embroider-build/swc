@@ -301,8 +301,10 @@ pub enum SyntaxError {
     ReservedArrowTypeParam,
     EmptyTypeArgumentList,
 
-    /// A content tag parser could not read a content tag.
+    /// A content tag parser could not read the content of a content tag.
     ContentTag(String),
+    /// A content tag has no closing tag. The error is on its opening tag.
+    ContentTagNotClosed(String),
     /// A content tag parser returned a position that is not the start of the
     /// closing tag.
     ContentEndIsNotClosingTag {
@@ -556,7 +558,9 @@ impl SyntaxError {
 
             SyntaxError::Eof => "Unexpected eof".into(),
 
-            SyntaxError::ContentTag(message) => message.clone().into(),
+            SyntaxError::ContentTag(message) | SyntaxError::ContentTagNotClosed(message) => {
+                message.clone().into()
+            }
             SyntaxError::ContentEndIsNotClosingTag { tag } => format!(
                 "The content tag parser did not return the position of a closing `</{tag}>` tag"
             )

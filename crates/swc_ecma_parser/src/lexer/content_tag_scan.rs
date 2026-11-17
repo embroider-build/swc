@@ -402,7 +402,7 @@ mod tests {
         assert!(scanned.tags.is_empty());
         assert!(matches!(
             scanned.errors[0].kind(),
-            SyntaxError::ContentTag(message) if message.contains("closing")
+            SyntaxError::ContentTagNotClosed(message) if message.contains("closing")
         ));
     }
 

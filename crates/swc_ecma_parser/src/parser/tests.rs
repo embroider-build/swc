@@ -1326,7 +1326,7 @@ fn bench_member_expr_es(b: &mut Bencher) {
 mod content_tag {
     use std::cell::RefCell;
 
-    use swc_common::{BytePos, FileName, SourceMap, Spanned};
+    use swc_common::{BytePos, FileName, SourceMap, Span, Spanned};
     use swc_ecma_ast::{ClassMember, Decl, Expr, ModuleItem, Stmt};
 
     use crate::{
@@ -1592,8 +1592,31 @@ mod content_tag {
             let err = parse_error("<template>hi", Some(&Tags::new(&["template"])));
             assert_eq!(
                 err.kind(),
-                &SyntaxError::ContentTag("The closing `</template>` tag is missing".into())
+                &SyntaxError::ContentTagNotClosed(
+                    "The closing `</template>` tag is missing".into()
+                )
             );
+            // On the opening tag. The file starts at byte position 1.
+            assert_eq!(err.span(), Span::new(BytePos(1), BytePos(11)));
+        }
+
+        #[test]
+        fn missing_closing_tag_in_a_class_body() {
+            let cm = SourceMap::default();
+            let src = "class A {\n  <template>hi\n}";
+            let fm = cm.new_source_file(FileName::Anon.into(), src.to_string());
+            let tags = Tags::new(&["template"]);
+            let lexer = Lexer::new(ts(), Default::default(), StringInput::from(&*fm), None)
+                .with_content_tag_parser(&tags);
+            let err = Parser::new_from(lexer).parse_module().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &SyntaxError::ContentTagNotClosed(
+                    "The closing `</template>` tag is missing".into()
+                )
+            );
+            // On the opening tag. The file starts at byte position 1.
+            assert_eq!(err.span(), Span::new(BytePos(13), BytePos(23)));
         }
 
         #[test]

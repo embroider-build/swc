@@ -553,8 +553,18 @@ impl<'a> Lexer<'a> {
                 },
             ),
             Err(err) => {
-                let pos = self.input().start_pos() + BytePos(err.offset.min(source.len()) as u32);
-                self.error_span(Span::new(pos, pos), SyntaxError::ContentTag(err.message))
+                let pos = |offset: usize| {
+                    self.input().start_pos() + BytePos(offset.min(source.len()) as u32)
+                };
+                if err.missing_closing_tag {
+                    self.error_span(
+                        Span::new(pos(open.start), pos(open.content_start)),
+                        SyntaxError::ContentTagNotClosed(err.message),
+                    )
+                } else {
+                    let pos = pos(err.offset);
+                    self.error_span(Span::new(pos, pos), SyntaxError::ContentTag(err.message))
+                }
             }
         }
     }

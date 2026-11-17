@@ -451,6 +451,13 @@ impl<I: Tokens> Parser<I> {
     fn parse_content_tag_contents(&mut self) -> PResult<ContentTagContent> {
         let start = self.input().cur_pos();
         let tok = self.input().cur();
+        if tok == Token::Error {
+            // Report the lexer's own error, such as a missing closing tag,
+            // instead of an unexpected token.
+            let err = tok.take_error(self.input_mut());
+            self.bump();
+            return Err(err);
+        }
         self.bump();
         match tok {
             Token::ContentTagContent => {

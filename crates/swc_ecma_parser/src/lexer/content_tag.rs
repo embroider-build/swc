@@ -50,16 +50,32 @@ impl OpenTag {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ContentTagError {
-    /// The byte offset in the source that the error is about.
+    /// The byte offset in the source that the error is about. It is not used
+    /// when the closing tag is missing, because that error is reported on the
+    /// opening tag.
     pub offset: usize,
     pub message: String,
+    /// Whether the content tag has no closing tag. Otherwise the error is in
+    /// the content, such as a comment that is not closed.
+    pub missing_closing_tag: bool,
 }
 
 impl ContentTagError {
+    /// An error in the content of a content tag, at `offset`.
     pub fn new(offset: usize, message: impl Into<String>) -> Self {
         Self {
             offset,
             message: message.into(),
+            missing_closing_tag: false,
+        }
+    }
+
+    /// The content tag has no closing tag.
+    pub fn missing_closing_tag(message: impl Into<String>) -> Self {
+        Self {
+            offset: 0,
+            message: message.into(),
+            missing_closing_tag: true,
         }
     }
 }
@@ -72,9 +88,6 @@ pub fn find_first_closing_tag(source: &str, open: &OpenTag) -> Result<usize, Con
         .find(&close)
         .map(|i| open.content_start + i)
         .ok_or_else(|| {
-            ContentTagError::new(
-                source.len(),
-                format!("The closing `{close}` tag is missing"),
-            )
+            ContentTagError::missing_closing_tag(format!("The closing `{close}` tag is missing"))
         })
 }
