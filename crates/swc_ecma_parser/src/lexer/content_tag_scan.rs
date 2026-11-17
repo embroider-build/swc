@@ -27,6 +27,16 @@ pub struct ScannedContentTag {
     pub in_class_body: bool,
 }
 
+// What a `{` starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Brace {
+    ClassBody,
+    // A block, or the body of a function.
+    Block,
+    // An object literal, or anything else that is a value.
+    Object,
+}
+
 /// What [scan_content_tags] found.
 #[derive(Debug, Default)]
 #[non_exhaustive]
@@ -43,8 +53,18 @@ pub struct ContentTagScan {
 /// The lexer cannot always tell what a `/` means without the parser. A `/`
 /// is read as the start of a regex when the token before it allows an
 /// expression to start, or when it follows the `)` of an `if`, `for`,
-/// `while` or `with`. That covers ordinary code, but a regex in an unusual
-/// place can be read as a division, and the regex's content as code.
+/// `while` or `with`, or the start of a `${` in a template literal. A `!`,
+/// `++` or `--` that follows a value is read as a postfix operator, so the
+/// `/` after it is a division. After a `}`, a `/` starts a regex when the
+/// `}` closes a block or a body, and is a division when it closes an object
+/// literal. A `{` opens an object literal after a token that needs a value,
+/// such as `=` or `(`. That is wrong for the block after `case x:` or a
+/// label, so a regex straight after that block is read as a division, and
+/// the regex's content as code.
+///
+/// Whether a content tag is a class member is a guess too. It is one when
+/// it is directly inside the body of a class and starts a member, which it
+/// does not after a token such as `=` that needs a value to follow it.
 pub fn scan_content_tags(
     syntax: Syntax,
     input: StringInput<'_>,
@@ -60,13 +80,21 @@ pub fn scan_content_tags(
     let mut regex_allowed = true;
     // For each open `(`, whether it follows `if`, `for`, `while` or `with`.
     let mut parens: Vec<bool> = vec![];
-    // For each open `{`, whether it starts the body of a class.
-    let mut braces: Vec<bool> = vec![];
-    let mut class_pending = false;
+    // What each open `{` starts.
+    let mut braces: Vec<Brace> = vec![];
+    // After `class`, how many `(` were open. The next `{` with that many open
+    // starts the class body. One inside more of them is in the heritage
+    // clause, as in `class A extends mix({ a: 1 }) {`.
+    let mut class_pending: Option<usize> = None;
+    // After `class`, how many `<` of its type parameters and type arguments
+    // are open. A `{` inside them is a type, as in `class A<T extends {}> {`.
+    let mut class_angles: usize = 0;
     // For each open `${` in a template literal, how many `{` are open inside
     // it.
     let mut substitutions: Vec<usize> = vec![];
     let mut prev: Option<Token> = None;
+    // The token before `prev`.
+    let mut before_prev: Option<Token> = None;
     // Whether the token being read was asked for as a regex.
     let mut regex_requested = false;
     // Where the last error token started, to stop if errors stop advancing.
@@ -77,6 +105,8 @@ pub fn scan_content_tags(
 
     while let Some(next) = lexer.next() {
         let mut token = next.token;
+        // What the `}` that this token is closed, if it is one.
+        let mut closed_brace = None;
         // The lexer reads a regex from the requested position until it is
         // told to stop, even when the regex is not valid.
         if regex_requested {
@@ -104,14 +134,53 @@ pub fn scan_content_tags(
                 continue;
             }
             Token::TemplateHead | Token::TemplateMiddle => substitutions.push(0),
-            Token::LParen => parens.push(matches!(
-                prev,
-                Some(Token::If | Token::For | Token::While | Token::With)
-            )),
-            Token::Class => class_pending = true,
+            // After a `.`, a keyword is a property name, as in `o.if(b)`.
+            Token::LParen => parens.push(
+                before_prev != Some(Token::Dot)
+                    && matches!(
+                        prev,
+                        Some(Token::If | Token::For | Token::While | Token::With)
+                    ),
+            ),
+            Token::Class if prev != Some(Token::Dot) => {
+                class_pending = Some(parens.len());
+                class_angles = 0;
+            }
+            // `class` is a property name in `{ class: 1 }`.
+            Token::Colon if prev == Some(Token::Class) => class_pending = None,
+            // The heritage clause cannot have a comparison outside
+            // parentheses, so these are type parameters or type arguments.
+            Token::Lt if class_pending == Some(parens.len()) => class_angles += 1,
+            Token::Gt | Token::RShift | Token::ZeroFillRShift
+                if class_pending == Some(parens.len()) =>
+            {
+                let closed = match token {
+                    Token::Gt => 1,
+                    Token::RShift => 2,
+                    _ => 3,
+                };
+                class_angles = class_angles.saturating_sub(closed);
+            }
             Token::LBrace | Token::DollarLBrace => {
-                braces.push(class_pending);
-                class_pending = false;
+                let starts_class = class_pending == Some(parens.len()) && class_angles == 0;
+                // After a token that needs a value, a `{` opens an object
+                // literal. After `;`, `{`, `=>`, `else` or `do` it opens a
+                // block or a body, though a value could follow them too.
+                let needs_value = prev.is_some_and(|prev| {
+                    prev.before_expr()
+                        && !matches!(
+                            prev,
+                            Token::Semi | Token::LBrace | Token::Arrow | Token::Else | Token::Do
+                        )
+                });
+                braces.push(if starts_class {
+                    class_pending = None;
+                    Brace::ClassBody
+                } else if needs_value {
+                    Brace::Object
+                } else {
+                    Brace::Block
+                });
                 if let Some(depth) = substitutions.last_mut() {
                     *depth += 1;
                 }
@@ -129,12 +198,27 @@ pub fn scan_content_tags(
                     if let Some(depth) = depth {
                         *depth -= 1;
                     }
-                    braces.pop();
+                    closed_brace = braces.pop();
                 }
             },
             Token::ContentTagStart => {
                 if let Some(tag) = lexer.state.open_content_tag.clone() {
-                    open = Some((tag, braces.last() == Some(&true)));
+                    // A member starts after the `{` of the class, a `;`, the
+                    // `}` of a method or another content tag, or after a
+                    // value, as in a field with no `;` after it. After a
+                    // token that needs a value, such as `=`, the content tag
+                    // is that value.
+                    let starts_member = match prev {
+                        Some(
+                            Token::LBrace | Token::Semi | Token::RBrace | Token::ContentTagEnd,
+                        ) => true,
+                        Some(prev) => !prev.before_expr(),
+                        None => false,
+                    };
+                    open = Some((
+                        tag,
+                        braces.last() == Some(&Brace::ClassBody) && starts_member,
+                    ));
                 }
             }
             Token::ContentTagContent => end = offset(next.span.hi),
@@ -153,8 +237,18 @@ pub fn scan_content_tags(
 
         regex_allowed = match token {
             Token::RParen => parens.pop().unwrap_or(false),
+            // A statement can follow a block or a body, and it can start
+            // with a regex. After an object literal, a `/` is a division.
+            Token::RBrace => closed_brace.is_some_and(|brace| brace != Brace::Object),
+            // After a value these are postfix operators, as in `x! / 2` and
+            // `i++ / 2`, so a `/` after them is a division. Otherwise they
+            // are prefix operators, and a regex can follow.
+            Token::Bang | Token::PlusPlus | Token::MinusMinus => regex_allowed,
+            // An expression starts after the `${` of a template literal.
+            Token::TemplateHead | Token::TemplateMiddle => true,
             token => token.before_expr(),
         };
+        before_prev = prev;
         prev = Some(token);
     }
 
@@ -366,11 +460,133 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("member", true),
-                ("field", true),
+                ("field", false),
                 ("method", false),
                 ("expression", false)
             ]
         );
+    }
+
+    fn members(src: &str) -> Vec<(&str, bool)> {
+        scan(src)
+            .tags
+            .iter()
+            .map(|tag| (&src[tag.open.content_start..tag.end], tag.in_class_body))
+            .collect()
+    }
+
+    #[test]
+    fn a_member_can_follow_a_field_with_no_semicolon() {
+        assert_eq!(
+            members("class A {\n  x = 1\n  <template>a</template>\n  <template>b</template>\n}"),
+            [("a", true), ("b", true)]
+        );
+    }
+
+    #[test]
+    fn a_content_tag_in_a_field_value_is_not_a_member() {
+        for src in [
+            "class A { x = <template>a</template> }",
+            "class A { x = f(<template>a</template>) }",
+            "class A { x = [1, <template>a</template>] }",
+            "class A { x = c ? <template>a</template> : 1 }",
+        ] {
+            assert_eq!(members(src), [("a", false)], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_brace_in_the_heritage_clause_does_not_start_the_class_body() {
+        assert_eq!(
+            members("class A extends mix({ a: 1 }) { <template>a</template> }"),
+            [("a", true)]
+        );
+    }
+
+    #[test]
+    fn class_as_a_property_name_does_not_start_a_class() {
+        assert_eq!(
+            members("let o = { class: 1 };\nlet f = () => { <template>a</template> };"),
+            [("a", false)]
+        );
+        assert_eq!(
+            members("el.class\nif (x) { <template>a</template> }"),
+            [("a", false)]
+        );
+    }
+
+    #[test]
+    fn a_slash_after_a_postfix_operator_is_a_division() {
+        for src in [
+            "let a = x! / 2; const T = <template>a</template>; let b = 1 / 2;",
+            "let a = i++ / 2; const T = <template>a</template>; let b = 1 / 2;",
+            "let a = i-- / 2; const T = <template>a</template>; let b = 1 / 2;",
+            "let a = o.if(b) / 2; const T = <template>a</template>; let b = 1 / 2;",
+        ] {
+            assert_eq!(members(src), [("a", false)], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_slash_after_a_prefix_operator_starts_a_regex() {
+        assert_eq!(
+            members(
+                "let a = !/<template>no<\\/template>/.test(x); const T = <template>a</template>;"
+            ),
+            [("a", false)]
+        );
+    }
+
+    #[test]
+    fn a_regex_can_start_a_template_literal_substitution() {
+        assert_eq!(
+            members(
+                "let a = `${/<template>no<\\/template>/.test(x)} ${/<template>no<\\/template>/}`; \
+                 const T = <template>a</template>;"
+            ),
+            [("a", false)]
+        );
+    }
+
+    #[test]
+    fn a_brace_in_the_type_parameters_does_not_start_the_class_body() {
+        for src in [
+            "class A<T extends {}> { <template>a</template> }",
+            "class A extends B<{ a: 1 }> { <template>a</template> }",
+            "class A extends B<C<{}>> { <template>a</template> }",
+            "class A<T> implements I<{}> { <template>a</template> }",
+        ] {
+            assert_eq!(members(src), [("a", true)], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_slash_after_a_block_starts_a_regex() {
+        for src in [
+            "if (x) { y() }\n/<template>no<\\/template>/.test(z) && go(); const T = \
+             <template>a</template>;",
+            "function f() {}\n/<template>no<\\/template>/.test(z); const T = \
+             <template>a</template>;",
+            "class B {}\n/<template>no<\\/template>/.test(z); const T = <template>a</template>;",
+            "let f = () => { g() }\n/<template>no<\\/template>/.test(z); const T = \
+             <template>a</template>;",
+            "try { g() } finally { h() }\n/<template>no<\\/template>/.test(z); const T = \
+             <template>a</template>;",
+        ] {
+            assert_eq!(members(src), [("a", false)], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_slash_after_an_object_literal_is_a_division() {
+        for src in [
+            "let a = { b: 1 } / 2; const T = <template>a</template>; let c = 1 / 2;",
+            "f({ b: 1 } / 2, [{}] / 2); const T = <template>a</template>; let c = 1 / 2;",
+            "let a = x ? { b: 1 } / 2 : { c: 1 } / 2; const T = <template>a</template>; let c = 1 \
+             / 2;",
+        ] {
+            assert_eq!(members(src), [("a", false)], "{src}");
+        }
     }
 
     #[test]

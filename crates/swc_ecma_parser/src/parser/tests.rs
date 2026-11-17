@@ -1661,6 +1661,23 @@ mod content_tag {
         }
 
         #[test]
+        fn is_called_once_for_each_content_tag() {
+            // The parser reads the arguments of a call twice, because they
+            // could be the parameters of an arrow function.
+            let parser = LastClosingTag::new(&["jsx", "tsx"]);
+            parse_with("f(<jsx>a</jsx>, (<tsx>b</tsx>));", &parser, |p| {
+                p.parse_module()
+            });
+            let calls: Vec<String> = parser
+                .calls
+                .into_inner()
+                .into_iter()
+                .map(|(_, open)| open.name)
+                .collect();
+            assert_eq!(calls, ["jsx", "tsx"]);
+        }
+
+        #[test]
         fn works_in_a_class_body() {
             let m = parse_with(
                 "class A {\n  <template><template>a</template></template>\n}",
