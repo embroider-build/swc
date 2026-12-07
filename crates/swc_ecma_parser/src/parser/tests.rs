@@ -36,6 +36,21 @@ fn assert_module_error(src: &'static str) -> Module {
     })
 }
 
+/// Assert that Parser.parse_program returns [Program::Script] and has errors.
+#[track_caller]
+fn assert_script_error(src: &'static str) -> Script {
+    test_parser(src, Default::default(), |p| {
+        let program = p.parse_program()?;
+
+        let errors = p.take_errors();
+        assert_ne!(errors, Vec::new());
+
+        let script = program.expect_script();
+
+        Ok(script)
+    })
+}
+
 #[test]
 fn parse_program_module_01() {
     module("import 'foo';");
@@ -47,6 +62,109 @@ fn parse_program_script_01() {
     script("let a = 5;");
     script("function foo() {}");
     script("const a = 00176;");
+}
+
+#[test]
+fn parse_program_unambiguous_await() {
+    for source in [
+        "await(undefined);",
+        "await + 0;",
+        "await - 0;",
+        "await * 2;",
+        "await ** 2;",
+        "await = 2;",
+        "await++;",
+        "await < 2;",
+        "await && value;",
+        "await\n0;",
+        "await[0];",
+        "await`template`;",
+        "await / 1 / u; var await = 1, u = 1;",
+        "await.foo;",
+        "await => 0;",
+        "await in object;",
+        "await instanceof Promise;",
+        "for (await of values) {}",
+        "function f() { await(undefined); }",
+        "function f(value = await(undefined)) {}",
+        "const f = () => await(undefined);",
+        "async function f() { await value; }",
+        "async function f() { for await (const value of values) {} }",
+        "class C { field = await(undefined); }",
+    ] {
+        script(source);
+    }
+
+    for source in [
+        "await value;",
+        "{ await value; }",
+        "for await (const value of values) {}",
+        "await + 0; export {};",
+        "await(undefined); export {};",
+    ] {
+        module(source);
+    }
+
+    assert_module_error("function f() { await(undefined); } export {};");
+    assert_module_error("class C { field = await(undefined); } export {};");
+    assert_module_error("async (x = await(undefined)) => {};");
+    assert_script_error("class C { field = await value; }");
+    assert_script_error("class C { static { await value; } }");
+
+    for source in [
+        "await as unknown;",
+        "await satisfies unknown;",
+        "await! + 1;",
+    ] {
+        test_parser(source, Syntax::Typescript(TsSyntax::default()), |p| {
+            p.parse_program().map(Program::expect_script)
+        });
+    }
+}
+
+#[test]
+fn parse_program_await_call_argument_as_script_call_expression() {
+    let script = script(
+        r#"
+        function await() {}
+        import("./fixture.js", await(undefined));
+        "#,
+    );
+
+    let Stmt::Expr(ExprStmt { expr, .. }) = &script.body[1] else {
+        panic!("expected a dynamic import expression statement")
+    };
+    let Expr::Call(import_call) = &**expr else {
+        panic!("expected a dynamic import call")
+    };
+    let Expr::Call(await_call) = &*import_call.args[1].expr else {
+        panic!("expected the second argument to be a call expression")
+    };
+    let Callee::Expr(callee) = &await_call.callee else {
+        panic!("expected an expression callee")
+    };
+    let Expr::Ident(callee) = &**callee else {
+        panic!("expected an identifier callee")
+    };
+
+    assert_eq!(callee.sym, "await");
+}
+
+#[test]
+fn parse_program_retry_preserves_comments_once() {
+    let comments = SingleThreadedComments::default();
+    test_parser_comment(
+        &comments,
+        "/* leading */ await(undefined); // trailing",
+        Default::default(),
+        |p| p.parse_program(),
+    );
+
+    let (leading, trailing) = comments.take_all();
+    let leading_count: usize = leading.borrow().values().map(Vec::len).sum();
+    let trailing_count: usize = trailing.borrow().values().map(Vec::len).sum();
+
+    assert_eq!(leading_count + trailing_count, 2);
 }
 
 #[test]
@@ -371,6 +489,143 @@ fn issue_10598_valid_non_tsx() {
 }
 
 #[test]
+fn this_parameters_are_split_from_params_during_recovery() {
+    test_parser(
+        "function valid(this: Context) {}
+function optional(this?: Context) {}
+function initialized(this = value) {}
+function optionalInitialized(this?: Context = value) {}
+function nestedObject({ this = value }) {}
+function nestedArray([this = value]) {}
+function misplaced(value: unknown, this: Context, this: OtherContext) {}
+function misplacedInitialized(value: unknown, this = fallback) {}
+class Accessors {
+    constructor(this = fallback) {}
+    get value(this?: Context) {
+        return fallback;
+    }
+    set value(this?: Context, value: number) {}
+}
+const object = {
+    get value(this?: Context) {
+        return fallback;
+    },
+    set value(this?: Context, value: number) {}
+};",
+        Syntax::Typescript(TsSyntax::default()),
+        |p| {
+            let module = p.parse_typescript_module()?;
+
+            let errors = p.take_errors();
+            assert_eq!(
+                errors
+                    .iter()
+                    .filter(|error| matches!(
+                        error.kind(),
+                        SyntaxError::Expected(expected, got)
+                            if expected == "," && got == "?"
+                    ))
+                    .count(),
+                6,
+                "errors: {errors:#?}"
+            );
+            assert_eq!(
+                errors
+                    .iter()
+                    .filter(|error| matches!(
+                        error.kind(),
+                        SyntaxError::Expected(expected, got)
+                            if expected == "," && got == "="
+                    ))
+                    .count(),
+                3,
+                "errors: {errors:#?}"
+            );
+            assert_eq!(
+                errors
+                    .iter()
+                    .filter(|error| matches!(error.kind(), SyntaxError::TS2680))
+                    .count(),
+                3,
+                "errors: {errors:#?}"
+            );
+            assert!(
+                errors
+                    .iter()
+                    .all(|error| !matches!(error.kind(), SyntaxError::TS1015)),
+                "errors: {errors:#?}"
+            );
+            assert_eq!(
+                errors
+                    .iter()
+                    .filter(|error| matches!(error.kind(), SyntaxError::GetterParam))
+                    .count(),
+                0,
+                "errors: {errors:#?}"
+            );
+            assert_eq!(
+                errors
+                    .iter()
+                    .filter(|error| matches!(error.kind(), SyntaxError::SetterParam))
+                    .count(),
+                0,
+                "errors: {errors:#?}"
+            );
+
+            let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(valid))) = &module.body[0] else {
+                panic!("expected a function declaration")
+            };
+            assert!(valid.function.this_param.is_some());
+
+            let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(optional))) = &module.body[1] else {
+                panic!("expected a function declaration")
+            };
+            assert!(optional.function.this_param.is_some());
+            assert!(optional.function.params.is_empty());
+
+            let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(initialized))) = &module.body[2] else {
+                panic!("expected a function declaration")
+            };
+            assert!(initialized.function.this_param.is_some());
+            assert!(initialized.function.params.is_empty());
+
+            let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(optional_initialized))) = &module.body[3]
+            else {
+                panic!("expected a function declaration")
+            };
+            assert!(optional_initialized.function.this_param.is_some());
+            assert!(optional_initialized.function.params.is_empty());
+
+            Ok(module)
+        },
+    );
+}
+
+#[test]
+fn type_signature_this_initializer_error() {
+    test_parser(
+        "type Signature = (this = fallback) => void;",
+        Syntax::Typescript(TsSyntax::default()),
+        |p| {
+            p.parse_typescript_module()
+                .expect_err("a function type parameter cannot have an initializer");
+
+            let errors = p.take_errors();
+            assert!(
+                errors.iter().any(|error| matches!(
+                    error.kind(),
+                    SyntaxError::Expected(expected, got)
+                        if expected == "," && got == "="
+                )),
+                "errors: {errors:#?}"
+            );
+
+            Ok(())
+        },
+    );
+}
+
+#[test]
 fn issue_2853_1() {
     test_parser("const a = \"\\0a\";", Default::default(), |p| {
         let program = p.parse_program()?;
@@ -610,7 +865,7 @@ fn async_arrow() {
             is_async: true,
             is_generator: false,
             params: Vec::new(),
-            body: Box::new(BlockStmtOrExpr::Expr(expr("foo"))),
+            body: Box::new(ArrowFunctionBody::Expr(expr("foo"))),
             ..Default::default()
         }))
     );
@@ -637,9 +892,9 @@ fn object_rest_pat() {
                 })],
                 type_ann: None
             })],
-            body: Box::new(BlockStmtOrExpr::BlockStmt(BlockStmt {
+            body: Box::new(ArrowFunctionBody::FunctionBody(FunctionBody {
                 span: DUMMY_SP,
-                ..Default::default()
+                stmts: Vec::new(),
             })),
             ..Default::default()
         }))
@@ -715,7 +970,7 @@ fn arrow_fn_no_args() {
             is_async: false,
             is_generator: false,
             params: Vec::new(),
-            body: Box::new(BlockStmtOrExpr::Expr(expr("1"))),
+            body: Box::new(ArrowFunctionBody::Expr(expr("1"))),
             ..Default::default()
         }))
     );
@@ -729,7 +984,7 @@ fn arrow_fn() {
             is_async: false,
             is_generator: false,
             params: vec![Pat::Ident(Ident::new_no_ctxt(atom!("a"), DUMMY_SP).into())],
-            body: Box::new(BlockStmtOrExpr::Expr(expr("1"))),
+            body: Box::new(ArrowFunctionBody::Expr(expr("1"))),
             ..Default::default()
         }))
     );
@@ -748,7 +1003,7 @@ fn arrow_fn_rest() {
                 arg: Box::new(Pat::Ident(Ident::new_no_ctxt(atom!("a"), DUMMY_SP).into())),
                 type_ann: None
             })],
-            body: Box::new(BlockStmtOrExpr::Expr(expr("1"))),
+            body: Box::new(ArrowFunctionBody::Expr(expr("1"))),
 
             ..Default::default()
         }))
@@ -761,7 +1016,7 @@ fn arrow_fn_no_paren() {
         Box::new(Expr::Arrow(ArrowExpr {
             span: DUMMY_SP,
             params: vec![Pat::Ident(Ident::new_no_ctxt(atom!("a"), DUMMY_SP).into())],
-            body: Box::new(BlockStmtOrExpr::Expr(expr("1"))),
+            body: Box::new(ArrowFunctionBody::Expr(expr("1"))),
             ..Default::default()
         }))
     );
@@ -1066,4 +1321,438 @@ fn bench_member_expr_es(b: &mut Bencher) {
         black_box(p.parse_expr()?);
         Ok(())
     });
+}
+
+mod content_tag {
+    use std::cell::RefCell;
+
+    use swc_common::{BytePos, FileName, SourceMap, Span, Spanned};
+    use swc_ecma_ast::{ClassMember, Decl, Expr, ModuleItem, Stmt};
+
+    use crate::{
+        error::{Error, SyntaxError},
+        lexer::{ContentTagError, ContentTagParser, Lexer, OpenTag},
+        parser::Parser,
+        PResult, StringInput, Syntax,
+    };
+
+    fn ts() -> Syntax {
+        Syntax::Typescript(Default::default())
+    }
+
+    /// Reads the given tags, and ends each one at the first closing tag.
+    struct Tags(Vec<String>);
+
+    impl Tags {
+        fn new(tags: &[&str]) -> Self {
+            Self(tags.iter().map(|tag| tag.to_string()).collect())
+        }
+    }
+
+    impl ContentTagParser for Tags {
+        fn tags(&self) -> &[String] {
+            &self.0
+        }
+    }
+
+    /// Ends each content tag at its last closing tag, and records what
+    /// `find_end` was given.
+    struct LastClosingTag {
+        tags: Vec<String>,
+        calls: RefCell<Vec<(String, OpenTag)>>,
+    }
+
+    impl LastClosingTag {
+        fn new(tags: &[&str]) -> Self {
+            Self {
+                tags: tags.iter().map(|tag| tag.to_string()).collect(),
+                calls: Default::default(),
+            }
+        }
+    }
+
+    impl ContentTagParser for LastClosingTag {
+        fn tags(&self) -> &[String] {
+            &self.tags
+        }
+
+        fn find_end(&self, source: &str, open: &OpenTag) -> Result<usize, ContentTagError> {
+            self.calls
+                .borrow_mut()
+                .push((source.to_string(), open.clone()));
+            match source.rfind(&format!("</{}>", open.name)) {
+                Some(end) if end >= open.content_start => Ok(end),
+                _ => Err(ContentTagError::new(open.content_start, "no closing tag")),
+            }
+        }
+    }
+
+    /// Reads `<template>`, and always returns the same result from
+    /// `find_end`.
+    struct Fixed {
+        tags: Vec<String>,
+        result: Result<usize, ContentTagError>,
+    }
+
+    impl Fixed {
+        fn new(result: Result<usize, ContentTagError>) -> Self {
+            Self {
+                tags: vec!["template".into()],
+                result,
+            }
+        }
+    }
+
+    impl ContentTagParser for Fixed {
+        fn tags(&self) -> &[String] {
+            &self.tags
+        }
+
+        fn find_end(&self, _: &str, _: &OpenTag) -> Result<usize, ContentTagError> {
+            self.result.clone()
+        }
+    }
+
+    /// Parses `src` with a content tag parser, and panics on any error.
+    fn parse_with<T>(
+        src: &'static str,
+        parser: &dyn ContentTagParser,
+        f: impl FnOnce(&mut Parser<Lexer>) -> PResult<T>,
+    ) -> T {
+        crate::with_test_sess(src, |handler, input| {
+            let lexer =
+                Lexer::new(ts(), Default::default(), input, None).with_content_tag_parser(parser);
+            let mut p = Parser::new_from(lexer);
+            let ret = f(&mut p);
+            let errors = p.take_errors();
+            let had_errors = !errors.is_empty();
+            for err in errors {
+                err.into_diagnostic(handler).emit();
+            }
+            let ret = ret.map_err(|err| err.into_diagnostic(handler).emit())?;
+            if had_errors {
+                return Err(());
+            }
+            Ok(ret)
+        })
+        .unwrap_or_else(|output| panic!("failed to parse\n{src}\n{output}"))
+    }
+
+    /// Parses `src` as one expression and returns the content of the content
+    /// tag.
+    fn expression_contents(src: &'static str, parser: &dyn ContentTagParser) -> String {
+        let expr = parse_with(src, parser, |p| p.parse_expr());
+        match *expr {
+            Expr::ContentTagExpression(tag) => tag.contents.value.to_string(),
+            other => panic!("expected a content tag expression, got {other:?}"),
+        }
+    }
+
+    /// Parses `src` as a module and returns the contents of its content tag
+    /// expressions, in order.
+    fn module_contents(src: &'static str, parser: &dyn ContentTagParser) -> Vec<String> {
+        let module = parse_with(src, parser, |p| p.parse_module());
+        let mut contents = vec![];
+        for item in module.body {
+            if let ModuleItem::Stmt(Stmt::Decl(Decl::Var(var))) = item {
+                for decl in var.decls {
+                    if let Some(Expr::ContentTagExpression(tag)) = decl.init.as_deref() {
+                        contents.push(tag.contents.value.to_string());
+                    }
+                }
+            }
+        }
+        contents
+    }
+
+    /// Parses `src` as one expression and returns the error. The file starts
+    /// at byte position 1, as it does in a fresh source map.
+    fn parse_error(src: &str, parser: Option<&dyn ContentTagParser>) -> Error {
+        let cm = SourceMap::default();
+        let fm = cm.new_source_file(FileName::Anon.into(), src.to_string());
+        let mut lexer = Lexer::new(ts(), Default::default(), StringInput::from(&*fm), None);
+        if let Some(parser) = parser {
+            lexer = lexer.with_content_tag_parser(parser);
+        }
+        match Parser::new_from(lexer).parse_expr() {
+            Ok(expr) => panic!("expected a parse error, got {expr:?}"),
+            Err(err) => err,
+        }
+    }
+
+    fn content_tag_class_member(m: &swc_ecma_ast::Module) -> String {
+        let class = match &m.body[0] {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Class(c))) => &c.class,
+            other => panic!("expected a class declaration, got {other:?}"),
+        };
+        match &class.body[0] {
+            ClassMember::ContentTagMember(tag) => tag.contents.value.to_string(),
+            other => panic!("expected a content tag member, got {other:?}"),
+        }
+    }
+
+    mod tags {
+        use super::*;
+
+        #[test]
+        fn plain_template() {
+            assert_eq!(
+                expression_contents("<template>hi</template>", &Tags::new(&["template"])),
+                "hi"
+            );
+        }
+
+        #[test]
+        fn custom_tag_name() {
+            assert_eq!(
+                expression_contents("<jsx>hi</jsx>", &Tags::new(&["jsx"])),
+                "hi"
+            );
+        }
+
+        #[test]
+        fn several_tag_names() {
+            assert_eq!(
+                module_contents(
+                    "let a = <template>x</template>;\nlet b = <style>y</style>;",
+                    &Tags::new(&["template", "style"])
+                ),
+                vec!["x", "y"]
+            );
+        }
+
+        #[test]
+        fn each_tag_is_closed_by_its_own_name() {
+            assert_eq!(
+                expression_contents(
+                    "<template>a</style>b</template>",
+                    &Tags::new(&["template", "style"])
+                ),
+                "a</style>b"
+            );
+        }
+
+        #[test]
+        fn names_that_are_not_listed_are_not_content_tags() {
+            assert!(!matches!(
+                parse_error("<template>hi</template>", Some(&Tags::new(&["jsx"]))).kind(),
+                SyntaxError::ContentTag(_)
+            ));
+        }
+
+        #[test]
+        fn longer_names_are_not_content_tags() {
+            assert!(!matches!(
+                parse_error("<templates>hi</templates>", Some(&Tags::new(&["template"]))).kind(),
+                SyntaxError::ContentTag(_)
+            ));
+        }
+
+        #[test]
+        fn no_content_tags_without_a_parser() {
+            assert!(!matches!(
+                parse_error("<template>hi</template>", None).kind(),
+                SyntaxError::ContentTag(_)
+            ));
+        }
+    }
+
+    mod default_end {
+        use super::*;
+
+        #[test]
+        fn ends_at_the_first_closing_tag() {
+            assert_eq!(
+                expression_contents(
+                    "<template><template>a</template>b</template>",
+                    &Tags::new(&["template"])
+                ),
+                "<template>a"
+            );
+        }
+
+        #[test]
+        fn content_may_contain_other_tags() {
+            assert_eq!(
+                expression_contents("<jsx><template>a</template></jsx>", &Tags::new(&["jsx"])),
+                "<template>a</template>"
+            );
+        }
+
+        #[test]
+        fn multibyte_content() {
+            assert_eq!(
+                expression_contents("<template>💩ü</template>", &Tags::new(&["template"])),
+                "💩ü"
+            );
+        }
+
+        #[test]
+        fn missing_closing_tag() {
+            let err = parse_error("<template>hi", Some(&Tags::new(&["template"])));
+            assert_eq!(
+                err.kind(),
+                &SyntaxError::ContentTagNotClosed(
+                    "The closing `</template>` tag is missing".into()
+                )
+            );
+            // On the opening tag. The file starts at byte position 1.
+            assert_eq!(err.span(), Span::new(BytePos(1), BytePos(11)));
+        }
+
+        #[test]
+        fn missing_closing_tag_in_a_class_body() {
+            let cm = SourceMap::default();
+            let src = "class A {\n  <template>hi\n}";
+            let fm = cm.new_source_file(FileName::Anon.into(), src.to_string());
+            let tags = Tags::new(&["template"]);
+            let lexer = Lexer::new(ts(), Default::default(), StringInput::from(&*fm), None)
+                .with_content_tag_parser(&tags);
+            let err = Parser::new_from(lexer).parse_module().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &SyntaxError::ContentTagNotClosed(
+                    "The closing `</template>` tag is missing".into()
+                )
+            );
+            // On the opening tag. The file starts at byte position 1.
+            assert_eq!(err.span(), Span::new(BytePos(13), BytePos(23)));
+        }
+
+        #[test]
+        fn in_a_class_body() {
+            let m = parse_with(
+                "class Modal {\n  <template>\n    <dialog open>After</dialog>\n  </template>\n}",
+                &Tags::new(&["template"]),
+                |p| p.parse_module(),
+            );
+            assert_eq!(
+                content_tag_class_member(&m),
+                "\n    <dialog open>After</dialog>\n  "
+            );
+        }
+    }
+
+    mod find_end {
+        use super::*;
+
+        #[test]
+        fn decides_where_the_content_ends() {
+            assert_eq!(
+                expression_contents(
+                    "<template><template>a</template>b</template>",
+                    &LastClosingTag::new(&["template"])
+                ),
+                "<template>a</template>b"
+            );
+        }
+
+        #[test]
+        fn is_given_the_whole_source_and_the_open_tag() {
+            let parser = LastClosingTag::new(&["jsx"]);
+            parse_with("let x = <jsx>a</jsx>;", &parser, |p| p.parse_module());
+            assert_eq!(
+                parser.calls.into_inner(),
+                vec![(
+                    "let x = <jsx>a</jsx>;".to_string(),
+                    OpenTag::new("jsx", 8, 13)
+                )]
+            );
+        }
+
+        #[test]
+        fn is_called_once_for_each_content_tag() {
+            // The parser reads the arguments of a call twice, because they
+            // could be the parameters of an arrow function.
+            let parser = LastClosingTag::new(&["jsx", "tsx"]);
+            parse_with("f(<jsx>a</jsx>, (<tsx>b</tsx>));", &parser, |p| {
+                p.parse_module()
+            });
+            let calls: Vec<String> = parser
+                .calls
+                .into_inner()
+                .into_iter()
+                .map(|(_, open)| open.name)
+                .collect();
+            assert_eq!(calls, ["jsx", "tsx"]);
+        }
+
+        #[test]
+        fn works_in_a_class_body() {
+            let m = parse_with(
+                "class A {\n  <template><template>a</template></template>\n}",
+                &LastClosingTag::new(&["template"]),
+                |p| p.parse_module(),
+            );
+            assert_eq!(content_tag_class_member(&m), "<template>a</template>");
+        }
+
+        #[test]
+        fn multibyte_content() {
+            assert_eq!(
+                expression_contents(
+                    "<template>💩</template>ü</template>",
+                    &LastClosingTag::new(&["template"])
+                ),
+                "💩</template>ü"
+            );
+        }
+
+        #[test]
+        fn error_is_reported_at_its_offset() {
+            let parser = Fixed::new(Err(ContentTagError::new(13, "This comment is not closed")));
+            let err = parse_error("<template>ab {{!-- </template>", Some(&parser));
+            assert_eq!(
+                err.kind(),
+                &SyntaxError::ContentTag("This comment is not closed".into())
+            );
+            // The file starts at byte position 1.
+            assert_eq!(err.span().lo, BytePos(14));
+        }
+
+        #[test]
+        fn end_must_be_a_closing_tag() {
+            let parser = Fixed::new(Ok(11));
+            assert_eq!(
+                parse_error("<template>ab</template>", Some(&parser)).kind(),
+                &SyntaxError::ContentEndIsNotClosingTag {
+                    tag: "template".into()
+                }
+            );
+        }
+
+        #[test]
+        fn end_must_not_be_before_the_content() {
+            // Offset 1 is a closing tag inside the string, before the content.
+            let parser = Fixed::new(Ok(1));
+            assert_eq!(
+                parse_error("\"</template>\", <template>ab</template>", Some(&parser)).kind(),
+                &SyntaxError::ContentEndIsNotClosingTag {
+                    tag: "template".into()
+                }
+            );
+        }
+
+        #[test]
+        fn end_must_be_on_a_character_boundary() {
+            let parser = Fixed::new(Ok(11));
+            assert_eq!(
+                parse_error("<template>💩</template>", Some(&parser)).kind(),
+                &SyntaxError::ContentEndIsNotClosingTag {
+                    tag: "template".into()
+                }
+            );
+        }
+
+        #[test]
+        fn end_past_the_source_is_rejected() {
+            let parser = Fixed::new(Ok(1000));
+            assert_eq!(
+                parse_error("<template>ab</template>", Some(&parser)).kind(),
+                &SyntaxError::ContentEndIsNotClosingTag {
+                    tag: "template".into()
+                }
+            );
+        }
+    }
 }

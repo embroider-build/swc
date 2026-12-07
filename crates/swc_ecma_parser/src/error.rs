@@ -134,6 +134,9 @@ pub enum SyntaxError {
 
     NullishCoalescingWithLogicalOp,
 
+    /// Erasing a postfix TypeScript cast would change binary operator grouping.
+    TsAssertionBinaryOp,
+
     MultipleDefault {
         /// Span of the previous default case
         previous: Span,
@@ -179,6 +182,7 @@ pub enum SyntaxError {
     DecoratorOnExport,
 
     TsRequiredAfterOptional,
+    TsOptionalRestElement,
     TsInvalidParamPropPat,
 
     SpaceBetweenHashAndIdent,
@@ -213,6 +217,8 @@ pub enum SyntaxError {
 
     DuplicatedRegExpFlags(char),
     UnknownRegExpFlags,
+    /// IdentifierPart in RegExp flags must not contain a UnicodeEscapeSequence.
+    UnicodeEscapeInRegExpFlags,
 
     TS1003,
     TS1005,
@@ -260,6 +266,7 @@ pub enum SyntaxError {
     TS1243(Atom, Atom),
     TS1244,
     TS1245,
+    TS1263,
     TS1267,
     TS1273(Atom),
     TS1274(Atom),
@@ -276,6 +283,7 @@ pub enum SyntaxError {
     TS2483,
     TS2491,
     TS2499,
+    TS2680,
     TS2703,
     TS4112,
     TS8038,
@@ -292,6 +300,16 @@ pub enum SyntaxError {
     ReservedTypeAssertion,
     ReservedArrowTypeParam,
     EmptyTypeArgumentList,
+
+    /// A content tag parser could not read the content of a content tag.
+    ContentTag(String),
+    /// A content tag has no closing tag. The error is on its opening tag.
+    ContentTagNotClosed(String),
+    /// A content tag parser returned a position that is not the start of the
+    /// closing tag.
+    ContentEndIsNotClosingTag {
+        tag: String,
+    },
 }
 
 impl SyntaxError {
@@ -377,6 +395,10 @@ impl SyntaxError {
                 format!("Expected '{token}', got '{got}'").into()
             }
             SyntaxError::ExpectedSemiForExprStmt { .. } => "Expected ';', '}' or <eof>".into(),
+            SyntaxError::TsAssertionBinaryOp => "An unparenthesized `as` or `satisfies` \
+                                                 expression cannot be followed by an operator \
+                                                 that would bind differently after type erasure"
+                .into(),
 
             SyntaxError::AwaitStar => "await* has been removed from the async functions proposal. \
                                        Use Promise.all() instead."
@@ -465,6 +487,9 @@ impl SyntaxError {
             SyntaxError::TsRequiredAfterOptional => {
                 "A required element cannot follow an optional element.".into()
             }
+            SyntaxError::TsOptionalRestElement => {
+                "A tuple member cannot be both optional and rest.".into()
+            }
             SyntaxError::SuperCallOptional => "Super call cannot be optional".into(),
             SyntaxError::OptChainCannotFollowConstructorCall => {
                 "Constructor in/after an optional chaining is not allowed.".into()
@@ -533,6 +558,14 @@ impl SyntaxError {
 
             SyntaxError::Eof => "Unexpected eof".into(),
 
+            SyntaxError::ContentTag(message) | SyntaxError::ContentTagNotClosed(message) => {
+                message.clone().into()
+            }
+            SyntaxError::ContentEndIsNotClosingTag { tag } => format!(
+                "The content tag parser did not return the position of a closing `</{tag}>` tag"
+            )
+            .into(),
+
             SyntaxError::TS2703 => {
                 "The operand of a delete operator must be a property reference.".into()
             }
@@ -591,6 +624,9 @@ impl SyntaxError {
                 format!("Duplicated regular expression flag '{flag}'.").into()
             }
             SyntaxError::UnknownRegExpFlags => "Unknown regular expression flags.".into(),
+            SyntaxError::UnicodeEscapeInRegExpFlags => {
+                "Regular expression flags cannot contain unicode escapes.".into()
+            }
 
             SyntaxError::TS1003 => "Expected an identifier".into(),
             SyntaxError::TS1005 => "Expected a semicolon".into(),
@@ -669,6 +705,9 @@ impl SyntaxError {
                 format!("'{left}' modifier cannot be used with '{right}' modifier.").into()
             }
             SyntaxError::TS1245 => "Abstract method cannot have an implementation.".into(),
+            SyntaxError::TS1263 => "Declarations with initializers cannot also have definite \
+                                    assignment assertions."
+                .into(),
             SyntaxError::TS1267 => "Abstract property cannot have an initializer.".into(),
             SyntaxError::TS1273(word) => {
                 format!("'{word}' modifier cannot appear on a type parameter").into()
@@ -713,6 +752,7 @@ impl SyntaxError {
             SyntaxError::TS2499 => "An interface can only extend an identifier/qualified-name \
                                     with optional type arguments."
                 .into(),
+            SyntaxError::TS2680 => "A 'this' parameter must be the first parameter.".into(),
             SyntaxError::TS4112 => "This member cannot have an 'override' modifier because its \
                                     containing class does not extend another class."
                 .into(),
